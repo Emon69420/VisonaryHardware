@@ -9,8 +9,8 @@
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "Emon's Time Machine";
-const char *password = "12341111";
+const char *ssid = "Parikshitganguly_2.4";
+const char *password = "987654321";
 
 void startCameraServer();
 void setupLedFlash();
@@ -46,21 +46,23 @@ void setup() {
   //config.pixel_format = PIXFORMAT_RGB565; // for face detection/recognition
   config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
   config.fb_location = CAMERA_FB_IN_PSRAM;
-  // Lower value => better quality. Use 8 for high-quality streaming (adjust if needed).
-  config.jpeg_quality = 4;
-  config.fb_count = 1;
+  // Lower value => better quality. Use a slightly higher value to reduce memory/CPU.
+  config.jpeg_quality = 12; // was 4
+  config.fb_count = 1;      // keep single buffer to reduce memory usage
 
   // if PSRAM IC present, init with UXGA resolution and higher JPEG quality
   //                      for larger pre-allocated frame buffer.
   if (config.pixel_format == PIXFORMAT_JPEG) {
     if (psramFound()) {
-      config.jpeg_quality = 10;
-      config.fb_count = 2;
-      config.grab_mode = CAMERA_GRAB_LATEST;
+      // Keep memory light even with PSRAM to avoid fragmentation/OOM when switching to HD
+      config.jpeg_quality = 12; // was 10
+      config.fb_count = 1;      // was 2
+      config.grab_mode = CAMERA_GRAB_WHEN_EMPTY; // use WHEN_EMPTY with single FB
     } else {
-      // Limit the frame size when PSRAM is not available
-      config.frame_size = FRAMESIZE_SVGA;
+      // Limit the frame size and keep allocations small when PSRAM is not available
+      config.frame_size = FRAMESIZE_VGA;        // was FRAMESIZE_SVGA
       config.fb_location = CAMERA_FB_IN_DRAM;
+      config.jpeg_quality = 15;                 // more compression on no-PSRAM
     }
   } else {
     // Best option for face detection/recognition
@@ -77,7 +79,10 @@ void setup() {
 
   // camera init
   esp_err_t err = esp_camera_init(&config);
-  if (err != ESP_OK) {
+  if (err == ESP_OK) {
+    sensor_t *s = esp_camera_sensor_get();
+    if (s) { s->set_hmirror(s, 1); }
+  } else {
     Serial.printf("Camera init failed with error 0x%x", err);
     return;
   }
@@ -90,7 +95,7 @@ void setup() {
     // Force vertical flip for both stream and capture
     s->set_vflip(s, 1);
     // The XIAO ESP32S3 with OV2640 needs both vflip and hmirror for correct orientation.
-    s->set_hmirror(s, 0);
+    s->set_hmirror(s, 1);  // was 0
     Serial.printf("After flip: vflip=%d hmirror=%d\n", s->status.vflip, s->status.hmirror);
   }
   // initial sensors are flipped vertically and colors are a bit saturated
@@ -112,6 +117,8 @@ void setup() {
 
   // Force saturation to maximum for vivid colors
   s->set_saturation(s, 2);
+  // Make default JPEG quality stable (avoid 0); use 4 per request
+  s->set_quality(s, 6);
 
 // Setup LED FLash if LED pin is defined in camera_pins.h
 #if defined(LED_GPIO_NUM)

@@ -20,12 +20,20 @@
 #include "sdkconfig.h"
 #include "camera_index.h"
 #include "board_config.h"
+#include "esp32-hal-psram.h"
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
 #endif
 
 #include <WiFi.h>
+
+// Quality clamp helper: many sensors behave poorly with quality < 10.
+static inline int clamp_quality(int q) {
+    if (q < 4) return 4; // safe minimum to avoid stalls; 0..3 may be unstable
+    if (q > 63) return 63;
+    return q;
+}
 
 // Function to apply contrast stretching (normalization)
 static void normalize_image(camera_fb_t *fb) {
@@ -67,6 +75,9 @@ int led_duty = 0;
 bool isStreaming = false;
 
 #endif
+
+// Prevent concurrent sensor reconfiguration while streaming
+static volatile bool camera_busy = false;
 
 typedef struct {
   httpd_req_t *req;
@@ -195,6 +206,19 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   int64_t fr_start = esp_timer_get_time();
 #endif
 
+  // Temporarily force JPEG quality=0 for this capture (clamped for stability)
+  sensor_t *s = esp_camera_sensor_get();
+  int original_quality = -1;
+  int requested_quality = 0;
+  int effective_quality = clamp_quality(requested_quality);
+  if (s) {
+    original_quality = s->status.quality;
+  }
+  camera_busy = true;
+  if (s) {
+    s->set_quality(s, effective_quality);
+  }
+
 #if defined(LED_GPIO_NUM)
   enable_led(true);
   vTaskDelay(150 / portTICK_PERIOD_MS);  // The LED needs to be turned on ~150ms before the call to esp_camera_fb_get()
@@ -206,6 +230,8 @@ static esp_err_t capture_handler(httpd_req_t *req) {
 
   if (!fb) {
     log_e("Camera capture failed");
+    if (s && original_quality >= 0) { s->set_quality(s, original_quality); }
+    camera_busy = false;
     httpd_resp_send_500(req);
     return ESP_FAIL;
   }
@@ -213,6 +239,12 @@ static esp_err_t capture_handler(httpd_req_t *req) {
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "X-Quality", "0");
+  {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", effective_quality);
+    httpd_resp_set_hdr(req, "X-Quality-Effective", buf);
+  }
 
   char ts[32];
   snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
@@ -228,13 +260,18 @@ static esp_err_t capture_handler(httpd_req_t *req) {
     res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
   } else {
     jpg_chunking_t jchunk = {req, 0};
-    res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
+    // Use quality=0 for software JPEG conversion as well (clamped)
+    res = frame2jpg_cb(fb, effective_quality, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
     httpd_resp_send_chunk(req, NULL, 0);
 #if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
     fb_len = jchunk.len;
 #endif
   }
   esp_camera_fb_return(fb);
+
+  // Restore original quality and release busy flag
+  if (s && original_quality >= 0) { s->set_quality(s, original_quality); }
+  camera_busy = false;
 #if ARDUHAL_LOG_LEVEL >= ARDUHAL_LOG_LEVEL_INFO
   int64_t fr_end = esp_timer_get_time();
 #endif
@@ -253,17 +290,52 @@ static esp_err_t textcapture_handler(httpd_req_t *req) {
     return ESP_FAIL;
   }
 
+  // Only OV2640 reliably supports FRAMESIZE_HD (1280x720)
+  if (s->id.PID != OV2640_PID) {
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "HD (1280x720) capture is only supported on OV2640.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+
+  // Require PSRAM for HD capture to avoid OOM on DRAM-only boards
+  if (!psramFound()) {
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "HD capture requires PSRAM. Reduce resolution or enable PSRAM.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+
   // Save originals
   int original_quality = s->status.quality;
   int original_contrast = s->status.contrast;
-  int original_sharpness = s->status.sharpness; // may be unused if sensor lacks API
+  int original_brightness = s->status.brightness;
+  int original_saturation = s->status.saturation;
+  pixformat_t original_format = s->pixformat;
+  framesize_t original_size = s->status.framesize;
+
+  camera_busy = true; // Block streaming loop while we reconfigure and capture
 
   // Apply requested settings just for this capture
-  s->set_quality(s, 0);          // Highest JPEG quality
-  s->set_contrast(s, 2);         // High contrast
-  if (s->set_sharpness) {        // Guard for sensors without sharpness control
-    s->set_sharpness(s, 2);      // High sharpness
+  // Ensure JPEG at 1280x720 (HD) with max saturation/contrast, min brightness, highest quality
+  if (s->set_pixformat(s, PIXFORMAT_JPEG) != 0) {
+    res = ESP_FAIL;
+    goto restore_and_fail;
   }
+  if (s->set_framesize(s, FRAMESIZE_HD) != 0) { // 1280x720
+    res = ESP_FAIL;
+    goto restore_and_fail;
+  }
+  {
+    int requested_quality = 0;
+    int effective_quality = clamp_quality(requested_quality);
+    s->set_quality(s, effective_quality);      // Highest JPEG quality (lower number = better)
+  }
+  s->set_contrast(s, 2);     // Max contrast
+  s->set_saturation(s, 2);   // Max saturation
+  s->set_brightness(s, -2);  // Min brightness
 
 #if defined(LED_GPIO_NUM)
   enable_led(true);
@@ -275,29 +347,34 @@ static esp_err_t textcapture_handler(httpd_req_t *req) {
 #endif
 
   if (!fb) {
-    log_e("Camera capture failed");
-    // Restore settings before returning
-    s->set_quality(s, original_quality);
-    s->set_contrast(s, original_contrast);
-    if (s->set_sharpness) s->set_sharpness(s, original_sharpness);
-    httpd_resp_send_500(req);
-    return ESP_FAIL;
+    log_e("Camera capture failed at HD");
+    res = ESP_FAIL;
+    goto restore_and_fail;
   }
 
   httpd_resp_set_type(req, "image/jpeg");
   httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=textcapture.jpg");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "X-Quality", "0");
+  {
+    int effective_quality = clamp_quality(0);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", effective_quality);
+    httpd_resp_set_hdr(req, "X-Quality-Effective", buf);
+  }
 
-  char ts[32];
-  snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
-  httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
+  {
+    char ts[32];
+    snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
+    httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
+  }
 
-  // If not JPEG, convert with max quality (0)
+  // fb should already be JPEG due to enforced pixformat
   if (fb->format == PIXFORMAT_JPEG) {
     res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
   } else {
     uint8_t *jpg_buf = NULL; size_t jpg_len = 0;
-    bool ok = frame2jpg(fb, 0, &jpg_buf, &jpg_len); // quality 0
+    bool ok = frame2jpg(fb, clamp_quality(0), &jpg_buf, &jpg_len); // clamped quality
     if (!ok) {
       log_e("JPEG conversion failed");
       res = ESP_FAIL;
@@ -310,12 +387,28 @@ static esp_err_t textcapture_handler(httpd_req_t *req) {
 
   esp_camera_fb_return(fb);
 
+restore_and_finish:
   // Restore original settings
   s->set_quality(s, original_quality);
   s->set_contrast(s, original_contrast);
-  if (s->set_sharpness) s->set_sharpness(s, original_sharpness);
-
+  s->set_brightness(s, original_brightness);
+  s->set_saturation(s, original_saturation);
+  s->set_framesize(s, original_size);
+  s->set_pixformat(s, original_format);
+  camera_busy = false;
   return res;
+
+restore_and_fail:
+  // Restore on failure and respond with error
+  s->set_quality(s, original_quality);
+  s->set_contrast(s, original_contrast);
+  s->set_brightness(s, original_brightness);
+  s->set_saturation(s, original_saturation);
+  s->set_framesize(s, original_size);
+  s->set_pixformat(s, original_format);
+  camera_busy = false;
+  httpd_resp_send_500(req);
+  return ESP_FAIL;
 }
 
 static esp_err_t ocr_capture_handler(httpd_req_t *req){
@@ -394,13 +487,178 @@ static esp_err_t ocr_capture_handler(httpd_req_t *req){
     return res;
 }
 
+// Minimal-change HD capture: force 1280x720 JPEG just for this request, restore immediately.
+static esp_err_t hdcapture_handler(httpd_req_t *req) {
+  camera_fb_t *fb = NULL;
+  esp_err_t res = ESP_OK;
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  // Guard: require OV2640 and PSRAM for HD to prevent OOM
+  if (s->id.PID != OV2640_PID) {
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "HD (1280x720) capture is supported on OV2640 only.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+  if (!psramFound()) {
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "HD capture requires PSRAM. Reduce resolution or enable PSRAM.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+
+  // Save only what we will touch
+  pixformat_t original_format = s->pixformat;
+  framesize_t original_size = s->status.framesize;
+  int original_awb = s->status.awb;
+  int original_agc = s->status.agc;
+  int original_aec = s->status.aec;
+  int original_quality = s->status.quality;
+
+  // Fast path: if already JPEG+HD, capture immediately
+  if (s->pixformat == PIXFORMAT_JPEG && s->status.framesize == FRAMESIZE_HD) {
+    camera_busy = true;
+    fb = esp_camera_fb_get();
+    if (!fb) {
+      camera_busy = false;
+      httpd_resp_send_500(req);
+      return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=hd.jpg");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "X-Hd-Fast-Path", "1");
+
+    char ts[32];
+    snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
+    httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
+
+    res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+    camera_busy = false;
+    return res;
+  }
+
+  camera_busy = true; // Pause streaming loop briefly for reconfiguration
+
+  // Enable AE/AGC/AWB only if they were off, so we don't fight user preferences unnecessarily
+  bool awb_changed = false, agc_changed = false, aec_changed = false;
+  if (!original_awb) { s->set_whitebal(s, 1); awb_changed = true; }
+  if (!original_agc) { s->set_gain_ctrl(s, 1); agc_changed = true; }
+  if (!original_aec) { s->set_exposure_ctrl(s, 1); aec_changed = true; }
+
+  // Ensure JPEG + 1280x720
+  if (s->pixformat != PIXFORMAT_JPEG && s->set_pixformat(s, PIXFORMAT_JPEG) != 0) {
+    // Restore flags
+    if (awb_changed) s->set_whitebal(s, original_awb);
+    if (agc_changed) s->set_gain_ctrl(s, original_agc);
+    if (aec_changed) s->set_exposure_ctrl(s, original_aec);
+    camera_busy = false;
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  if (s->set_framesize(s, FRAMESIZE_HD) != 0) { // 1280x720
+    // Restore and inform client
+    s->set_pixformat(s, original_format);
+    if (awb_changed) s->set_whitebal(s, original_awb);
+    if (agc_changed) s->set_gain_ctrl(s, original_agc);
+    if (aec_changed) s->set_exposure_ctrl(s, original_aec);
+    camera_busy = false;
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "HD (1280x720) capture not supported by current sensor/config.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+
+  // Optionally relax JPEG quality so encoding is faster (restore later)
+  s->set_quality(s, 12);
+
+  // Kick the pipeline once, then wait a fixed 2 seconds for AE/AGC/AWB to stabilize
+  camera_fb_t *kick = esp_camera_fb_get();
+  if (kick) { esp_camera_fb_return(kick); }
+  vTaskDelay(2000 / portTICK_PERIOD_MS); // stabilization delay requested
+
+#if defined(LED_GPIO_NUM)
+  // Short pre-flash before final capture
+  enable_led(true);
+  vTaskDelay(150 / portTICK_PERIOD_MS);
+#endif
+
+  // Final capture with short timeout
+  int64_t cap_t0 = esp_timer_get_time();
+  fb = NULL;
+  while (true) {
+    fb = esp_camera_fb_get();
+    if (fb) break;
+    if ((esp_timer_get_time() - cap_t0) > 500000) { // 0.5s timeout after stabilization
+      break;
+    }
+    vTaskDelay(10 / portTICK_PERIOD_MS);
+  }
+
+#if defined(LED_GPIO_NUM)
+  enable_led(false);
+#endif
+
+  if (!fb) {
+    // Restore immediately
+    s->set_quality(s, original_quality);
+    s->set_framesize(s, original_size);
+    s->set_pixformat(s, original_format);
+    if (awb_changed) s->set_whitebal(s, original_awb);
+    if (agc_changed) s->set_gain_ctrl(s, original_agc);
+    if (aec_changed) s->set_exposure_ctrl(s, original_aec);
+    camera_busy = false;
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    const char *msg = "Failed to capture HD frame after stabilization.";
+    httpd_resp_send(req, msg, strlen(msg));
+    return ESP_FAIL;
+  }
+
+  httpd_resp_set_type(req, "image/jpeg");
+  httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=hd.jpg");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_set_hdr(req, "X-Hd-Fast-Path", "0");
+  httpd_resp_set_hdr(req, "X-Hd-Stabilize", "2000ms");
+
+  {
+    char ts[32];
+    snprintf(ts, 32, "%lld.%06ld", fb->timestamp.tv_sec, fb->timestamp.tv_usec);
+    httpd_resp_set_hdr(req, "X-Timestamp", (const char *)ts);
+  }
+
+  // Send captured JPEG
+  res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
+  esp_camera_fb_return(fb);
+
+  // Restore original capture settings
+  s->set_quality(s, original_quality);
+  s->set_framesize(s, original_size);
+  s->set_pixformat(s, original_format);
+  if (awb_changed) s->set_whitebal(s, original_awb);
+  if (agc_changed) s->set_gain_ctrl(s, original_agc);
+  if (aec_changed) s->set_exposure_ctrl(s, original_aec);
+  camera_busy = false;
+  return res;
+}
+
 static esp_err_t stream_handler(httpd_req_t *req) {
   camera_fb_t *fb = NULL;
   struct timeval _timestamp;
   esp_err_t res = ESP_OK;
   size_t _jpg_buf_len = 0;
   uint8_t *_jpg_buf = NULL;
-  char *part_buf[128];
+  char part_buf[128];
 
   static int64_t last_frame = 0;
   if (!last_frame) {
@@ -421,6 +679,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
 #endif
 
   while (true) {
+    if (camera_busy) { vTaskDelay(1); continue; }
     fb = esp_camera_fb_get();
     if (!fb) {
       log_e("Camera capture failed");
@@ -429,7 +688,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       _timestamp.tv_sec = fb->timestamp.tv_sec;
       _timestamp.tv_usec = fb->timestamp.tv_usec;
       if (fb->format != PIXFORMAT_JPEG) {
-        bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
+        bool jpeg_converted = frame2jpg(fb, clamp_quality(0), &_jpg_buf, &_jpg_buf_len); // clamped quality for stream
         esp_camera_fb_return(fb);
         fb = NULL;
         if (!jpeg_converted) {
@@ -445,7 +704,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
     }
     if (res == ESP_OK) {
-      size_t hlen = snprintf((char *)part_buf, 128, _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
+      size_t hlen = snprintf((char *)part_buf, sizeof(part_buf), _STREAM_PART, _jpg_buf_len, _timestamp.tv_sec, _timestamp.tv_usec);
       res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
     }
     if (res == ESP_OK) {
@@ -532,7 +791,7 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
       res = s->set_framesize(s, (framesize_t)val);
     }
   } else if (!strcmp(variable, "quality")) {
-    res = s->set_quality(s, val);
+    res = s->set_quality(s, clamp_quality(val));
   } else if (!strcmp(variable, "contrast")) {
     res = s->set_contrast(s, val);
   } else if (!strcmp(variable, "brightness")) {
@@ -870,6 +1129,59 @@ static esp_err_t api_stream_handler(httpd_req_t *req) {
   return httpd_resp_send(req, resp, len);
 }
 
+// Toggle the stream to HD (1280x720) or back to VGA so future /hd-capture is instant
+static esp_err_t stream_hd_handler(httpd_req_t *req) {
+  char *buf = NULL;
+  char on_param[8];
+  bool turn_on = true; // default to on if not provided
+
+  if (parse_get(req, &buf) == ESP_OK) {
+    if (httpd_query_key_value(buf, "on", on_param, sizeof(on_param)) == ESP_OK) {
+      turn_on = atoi(on_param) != 0;
+    }
+    free(buf);
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  if (turn_on) {
+    // Guard HD streaming on devices without PSRAM or without OV2640
+    if (!psramFound() || s->id.PID != OV2640_PID) {
+      httpd_resp_set_status(req, "409 Conflict");
+      httpd_resp_set_type(req, "text/plain");
+      const char *msg = "HD streaming requires OV2640 with PSRAM.";
+      httpd_resp_send(req, msg, strlen(msg));
+      return ESP_FAIL;
+    }
+  }
+
+  camera_busy = true;
+  if (s->pixformat != PIXFORMAT_JPEG) {
+    s->set_pixformat(s, PIXFORMAT_JPEG);
+  }
+  int r = 0;
+  if (turn_on) {
+    r = s->set_framesize(s, FRAMESIZE_HD);
+  } else {
+    r = s->set_framesize(s, FRAMESIZE_VGA);
+  }
+  camera_busy = false;
+
+  if (r != 0) {
+    return httpd_resp_send_500(req);
+  }
+
+  char resp[64];
+  snprintf(resp, sizeof(resp), "{\"hd\":%s,\"framesize\":%u}", turn_on ? "true" : "false", (unsigned)s->status.framesize);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, resp, strlen(resp));
+}
+
 void startCameraServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_uri_handlers = 16;
@@ -954,126 +1266,100 @@ void startCameraServer() {
       .user_ctx  = NULL
   };
 
-  httpd_uri_t stream_uri = {
-    .uri = "/stream",
+  // New endpoint: HD capture without altering other settings
+  httpd_uri_t hd_capture_uri = {
+    .uri = "/hd-capture",
     .method = HTTP_GET,
-    .handler = stream_handler,
+    .handler = hdcapture_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
 
+  // Additional optional endpoints
   httpd_uri_t bmp_uri = {
     .uri = "/bmp",
     .method = HTTP_GET,
     .handler = bmp_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
-
   httpd_uri_t xclk_uri = {
     .uri = "/xclk",
     .method = HTTP_GET,
     .handler = xclk_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
-
   httpd_uri_t reg_uri = {
     .uri = "/reg",
     .method = HTTP_GET,
     .handler = reg_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
-
   httpd_uri_t greg_uri = {
     .uri = "/greg",
     .method = HTTP_GET,
     .handler = greg_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
-
   httpd_uri_t pll_uri = {
     .uri = "/pll",
     .method = HTTP_GET,
     .handler = pll_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
-
   httpd_uri_t win_uri = {
-    .uri = "/resolution",
+    .uri = "/win",
     .method = HTTP_GET,
     .handler = win_handler,
     .user_ctx = NULL
-#ifdef CONFIG_HTTPD_WS_SUPPORT
-    ,
-    .is_websocket = true,
-    .handle_ws_control_frames = false,
-    .supported_subprotocol = NULL
-#endif
   };
 
-  ra_filter_init(&ra_filter, 20);
+  // New endpoint to toggle stream framesize to HD/VGA
+  httpd_uri_t stream_hd_uri = {
+    .uri = "/stream-hd",
+    .method = HTTP_GET,
+    .handler = stream_hd_handler,
+    .user_ctx = NULL
+  };
 
-  log_i("Starting web server on port: '%d'", config.server_port);
+  // Start the main camera HTTP server (port 80)
   if (httpd_start(&camera_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(camera_httpd, &index_uri);
-    httpd_register_uri_handler(camera_httpd, &cmd_uri);
     httpd_register_uri_handler(camera_httpd, &status_uri);
+    httpd_register_uri_handler(camera_httpd, &cmd_uri);
     httpd_register_uri_handler(camera_httpd, &capture_uri);
     httpd_register_uri_handler(camera_httpd, &textcapture_uri);
+    httpd_register_uri_handler(camera_httpd, &ocr_capture_uri);
+    httpd_register_uri_handler(camera_httpd, &hd_capture_uri);
     httpd_register_uri_handler(camera_httpd, &bmp_uri);
-
     httpd_register_uri_handler(camera_httpd, &xclk_uri);
     httpd_register_uri_handler(camera_httpd, &reg_uri);
     httpd_register_uri_handler(camera_httpd, &greg_uri);
     httpd_register_uri_handler(camera_httpd, &pll_uri);
     httpd_register_uri_handler(camera_httpd, &win_uri);
     httpd_register_uri_handler(camera_httpd, &api_stream_uri);
-    httpd_register_uri_handler(camera_httpd, &ocr_capture_uri);
+    httpd_register_uri_handler(camera_httpd, &stream_hd_uri);
   }
 
-  // start stream server on a different port so streaming doesn't block REST endpoints
-  config.server_port += 1;
-  config.ctrl_port += 1;
-  // remember the stream server port for redirects
-  stream_server_port = config.server_port;
-  log_i("Starting stream server on port: '%d'", config.server_port);
-  if (httpd_start(&stream_httpd, &config) == ESP_OK) {
+  // Start a dedicated MJPEG stream server on port 81
+  httpd_config_t stream_cfg = HTTPD_DEFAULT_CONFIG();
+  stream_cfg.server_port = 81;
+  stream_cfg.ctrl_port = stream_cfg.ctrl_port + 1; // ensure unique
+  stream_cfg.max_uri_handlers = 8;
+
+  if (httpd_start(&stream_httpd, &stream_cfg) == ESP_OK) {
+    httpd_uri_t stream_uri = {
+      .uri = "/stream",
+      .method = HTTP_GET,
+      .handler = stream_handler,
+      .user_ctx = NULL
+    };
     httpd_register_uri_handler(stream_httpd, &stream_uri);
+    stream_server_port = stream_cfg.server_port;
+  } else {
+    stream_server_port = 0;
   }
+
+  // Initialize frame time filter for logging
+  ra_filter_init(&ra_filter, 20);
 }
 
 void setupLedFlash() {
